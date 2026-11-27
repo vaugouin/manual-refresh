@@ -67,6 +67,64 @@ CONTENT_CONFIG = {
 }
 
 
+# Tables that hold a page's content, all keyed by (ID_WIKIDATA, LANG). The page row itself
+# (T_WC_WIKIPEDIA_PAGE_LANG) is kept, with PAGE_EXISTS = 0, so a removal stays visible and a
+# page that comes back is simply written again (f_writelangtodb sets PAGE_EXISTS back to 1).
+PAGE_CONTENT_TABLES = (
+    "T_WC_WIKIPEDIA_PAGE_LANG_SECTION",
+    "T_WC_WIKIPEDIA_PAGE_LANG_LINK",
+    "T_WC_WIKIPEDIA_PAGE_LANG_REFERENCE",
+    "T_WC_WIKIPEDIA_PAGE_LANG_IMAGE",
+)
+
+
+def f_markpageremoved(wikidata_id, strlanguage, cursor2, strreason, blncommit=True):
+    """Mark one (Qid, language) Wikipedia page as removed and delete its content rows.
+
+    A page leaves Wikipedia in two ways: the article is deleted (the parse API answers
+    "missingtitle"), or Wikidata stops linking the item to any article in that language
+    (sitelink removed, or moved to another item). Before WIKIPEDIA-CRAWLER-029 neither case
+    touched the database: PAGE_EXISTS stayed 1 and the old sections went on being served as
+    live content. Returns True when a live page row was found and marked.
+    """
+    cursor2.execute(
+        "SELECT ID_ROW FROM T_WC_WIKIPEDIA_PAGE_LANG WHERE ID_WIKIDATA = %s AND LANG = %s "
+        "AND (PAGE_EXISTS IS NULL OR PAGE_EXISTS <> 0)", (wikidata_id, strlanguage))
+    blnfound = cursor2.fetchone() is not None
+    if blnfound:
+        strnow = datetime.now(cp.paris_tz).strftime("%Y-%m-%d %H:%M:%S")
+        cursor2.execute(
+            "UPDATE T_WC_WIKIPEDIA_PAGE_LANG SET PAGE_EXISTS = 0, MAIN_IMAGE_URL = NULL, "
+            "LAST_CRAWLED_AT = %s, TIM_UPDATED = %s WHERE ID_WIKIDATA = %s AND LANG = %s",
+            (strnow, strnow, wikidata_id, strlanguage))
+    # The content rows go even when the page row was already marked: a page marked by an
+    # earlier pass whose deletes failed half-way is finished here.
+    for strtable in PAGE_CONTENT_TABLES:
+        cursor2.execute(f"DELETE FROM {strtable} WHERE ID_WIKIDATA = %s AND LANG = %s",
+                        (wikidata_id, strlanguage))
+    if blncommit:
+        cp.connectioncp.commit()
+    if blnfound:
+        print(f"Wikipedia page removed: {wikidata_id} ({strlanguage}), {strreason}")
+    return blnfound
+
+
+def f_sitelinkremoved(arrentities, wikidata_id, strkey, strprops="sitelinks"):
+    """True only when wbgetentities positively says the item has no ``strkey`` sitelink.
+
+    An item absent from the answer (API error, Qid redirected to another item) or flagged
+    "missing" (item deleted) proves nothing about the article, so it is never read as a
+    removal: a false "removed" would delete a live page's content.
+    """
+    entity = (arrentities or {}).get(wikidata_id)
+    if not isinstance(entity, dict) or "missing" in entity or entity.get("id") != wikidata_id:
+        return False
+    sitelinks = entity.get(strprops)
+    if not isinstance(sitelinks, dict):
+        return False
+    return strkey not in sitelinks
+
+
 def f_fetchlangpayload(session, wikidata_id, page_title, strkey, strlanguage, needs_image):
     """Fetch all network/parse data for one (entity, language) Wikipedia page.
 
@@ -93,6 +151,10 @@ def f_fetchlangpayload(session, wikidata_id, page_title, strkey, strlanguage, ne
         "http_status": None,
         "success": False,
         "has_content": False,
+        # True when Wikipedia answered that the page does not exist (parse API "missingtitle"):
+        # the sitelink still names it but the article was deleted. f_writelangtodb then marks
+        # the page removed instead of keeping its old content as if it were live.
+        "missing": False,
         # (display_order, title, CONTENT, CONTENT_MD); CONTENT_MD is None on the legacy fallback.
         "sections": [],
         "links": [],
@@ -167,6 +229,8 @@ def f_fetchlangpayload(session, wikidata_id, page_title, strkey, strlanguage, ne
         print(f'parse API error "{strerrorcode}" for {page_title} ({strlanguage}): {strerrorinfo}')
         intsuccess = False
         data = None
+        if strerrorcode == 'missingtitle':
+            payload["missing"] = True
         if strerrorcode != 'maxlag':
             break  # missingtitle, invalidtitle, ... -- retrying will not help
         dblretryafter = 5.0
@@ -190,7 +254,8 @@ def f_fetchlangpayload(session, wikidata_id, page_title, strkey, strlanguage, ne
             # Should the converter ever fail on a page, the page keeps the legacy plain-text
             # extraction, with no Markdown, links or references, rather than losing its sections.
             try:
-                converted = wcmd.convert_page(soup, strlanguage)
+                # 1.1.5: the page's own title, so links to the page itself stay plain text.
+                converted = wcmd.convert_page(soup, strlanguage, data.get('parse', {}).get('title') or page_title)
                 payload["sections"] = converted["sections"]
                 payload["links"] = converted["links"]
                 payload["refs"] = converted["refs"]
@@ -238,6 +303,10 @@ def f_writelangtodb(payload, lngid, wikidata_id, strlanguage, strcontent, intind
     the single-Qid entry point passes ``False`` so a parallel container never
     clobbers the main crawler's monitoring counters.
     """
+    if payload.get("missing"):
+        f_markpageremoved(wikidata_id, strlanguage, cursor2, "deleted on Wikipedia (missingtitle)")
+        return lngencount, lngfrcount
+
     strkey = payload["site_key"]
     page_title = payload["page_title"]
     strwikipediapageurl = payload["page_url"]
@@ -262,12 +331,24 @@ def f_writelangtodb(payload, lngid, wikidata_id, strlanguage, strcontent, intind
     if strimagetable != "" and strimagecolumn != "":
         if strmainimageurl:
             print("Found an image:", strmainimageurl)
-            arrcouples = {}
-            arrcouples["ID_WIKIDATA"] = wikidata_id
-            arrcouples[strimagecolumn] = strmainimageurl
-            strsqlupdatecondition = f"ID_WIKIDATA = '{wikidata_id}'"
-            cp.f_sqlupdatearray(strimagetable, arrcouples, strsqlupdatecondition, 1)
+            # 1.1.4: update only, never insert. f_sqlupdatearray inserts when the row is
+            # missing, which on a Qid the Wikidata crawler has not loaded yet means a row
+            # holding nothing but ID_WIKIDATA and the image: refused on the movie and serie
+            # tables (ID_MOVIE / ID_SERIE NOT NULL, "Field 'ID_SERIE' doesn't have a default
+            # value"), silently accepted as a stub on the others. The image is not lost:
+            # MAIN_IMAGE_URL in T_WC_WIKIPEDIA_PAGE_LANG below carries it either way.
+            cursor2.execute(f"SELECT 1 FROM {strimagetable} WHERE ID_WIKIDATA = %s LIMIT 1", (wikidata_id,))
+            if cursor2.fetchone():
+                arrcouples = {}
+                arrcouples[strimagecolumn] = strmainimageurl
+                strsqlupdatecondition = f"ID_WIKIDATA = '{wikidata_id}'"
+                cp.f_sqlupdatearray(strimagetable, arrcouples, strsqlupdatecondition, 1)
+            else:
+                print(f"No {strimagetable} row for {wikidata_id} yet: legacy image column skipped.")
 
+    # 1.1.6: a Wikimedia Enterprise snapshot record carries no image list
+    # (wikipedia_dump_ingest.py sets keep_images): its page keeps the image rows it has.
+    blnwriteimages = not payload.get("keep_images")
     try:
         arrpageimages = payload["page_images"]
         # WIKIPEDIA-CRAWLER-019 (correctif B): there is deliberately NO first-page-image
@@ -290,7 +371,7 @@ def f_writelangtodb(payload, lngid, wikidata_id, strlanguage, strcontent, intind
         #
         # Consequence, accepted: entities whose Wikipedia page has no lead image now
         # keep no main image at all. An empty illustration is honest; a guess is not.
-        if not strmainimageurl and strimagetable != "" and strimagecolumn != "":
+        if blnwriteimages and not strmainimageurl and strimagetable != "" and strimagecolumn != "":
             print(f"No lead image for {wikidata_id} ({strlanguage}): "
                   f"{len(arrpageimages)} page image(s) available, none used as main "
                   f"image (no fallback by design). Column left untouched.")
@@ -320,7 +401,7 @@ def f_writelangtodb(payload, lngid, wikidata_id, strlanguage, strcontent, intind
             cursor2.execute(
                 f"DELETE FROM T_WC_WIKIPEDIA_PAGE_LANG_IMAGE WHERE ID_WIKIDATA = '{wikidata_id}' AND LANG = '{strlanguage}' AND DISPLAY_ORDER > {len(arrimagerows)}"
             )
-        else:
+        elif blnwriteimages:
             cursor2.execute(
                 f"DELETE FROM T_WC_WIKIPEDIA_PAGE_LANG_IMAGE WHERE ID_WIKIDATA = '{wikidata_id}' AND LANG = '{strlanguage}'"
             )
