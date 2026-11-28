@@ -44,4 +44,4 @@ for f in *.py; do for d in ../tmdb-crawler ../wikipedia-crawler; do [ -f $d/$f ]
 ---
 
 **Last Updated**: 2026-11-27
-**Current Version**: 1.1.4
+**Current Version**: 1.1.5
